@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Marker Sheet Measure Demo</title>
+  <style>
+    :root { --bg:#0f172a; --card:#111827; --fg:#e5e7eb; --muted:#94a3b8; --acc:#22c55e; --warn:#f59e0b; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg); }
+    .wrap { max-width:1100px; margin:0 auto; padding:14px; }
+    h1 { font-size:1.2rem; margin:0 0 8px; }
+    .grid { display:grid; grid-template-columns:1fr; gap:12px; }
+    @media(min-width:980px){ .grid { grid-template-columns: 1.2fr .8fr; } }
+    .card { background:var(--card); border-radius:16px; padding:12px; box-shadow:0 10px 24px rgba(0,0,0,.25); }
+    .controls { display:grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap:8px; }
+    @media(min-width:680px){ .controls { grid-template-columns: repeat(4,minmax(0,1fr)); } }
+    label { display:block; font-size:.85rem; color:var(--muted); margin-bottom:4px; }
+    input, button, select { width:100%; border:none; border-radius:12px; padding:10px 12px; font-size:16px; }
+    input, select { background:#1f2937; color:var(--fg); }
+    button { background:#2563eb; color:white; font-weight:700; }
+    button.secondary { background:#374151; }
+    button.good { background:#16a34a; }
+    button.warn { background:#b45309; }
+    video, canvas { width:100%; border-radius:14px; background:black; display:block; }
+    .small { font-size:.86rem; color:var(--muted); line-height:1.45; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; }
+    .pill { display:inline-block; background:#1f2937; padding:6px 10px; border-radius:999px; font-size:.9rem; }
+    .result { font-size:1.05rem; line-height:1.7; }
+    .ok { color:var(--acc); font-weight:700; }
+    .warnText { color:var(--warn); }
+    .hidden { display:none; }
+    a { color:#93c5fd; }
+    pre { white-space:pre-wrap; font-size:.85rem; color:#cbd5e1; background:#0b1220; padding:10px; border-radius:12px; }
+  </style>
+  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <h1>印刷マーカーシート寸法測定デモ（iPhone / iPad Safari向け）</h1>
+  <div class="grid">
+    <div class="card">
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="overlay"></canvas>
+      <canvas id="work" class="hidden"></canvas>
+      <div class="row" style="margin-top:10px">
+        <span class="pill" id="cvStatus">OpenCV.js 読み込み中…</span>
+        <span class="pill" id="camStatus">カメラ未開始</span>
+        <span class="pill" id="detectStatus">未検出</span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="controls">
+        <div>
+          <label>シート横幅(mm)</label>
+          <input id="sheetW" type="number" value="210" step="0.1">
+        </div>
+        <div>
+          <label>シート縦幅(mm)</label>
+          <input id="sheetH" type="number" value="297" step="0.1">
+        </div>
+        <div>
+          <label>最小面積比(物体)</label>
+          <input id="minArea" type="number" value="0.005" step="0.001">
+        </div>
+        <div>
+          <label>二値化</label>
+          <select id="thMode">
+            <option value="otsu">Otsu自動</option>
+            <option value="adaptive">Adaptive</option>
+          </select>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="startBtn">カメラ開始</button>
+        <button class="secondary" id="snapBtn">静止して測定</button>
+        <button class="good" id="downloadBtn">CSV保存</button>
+        <button class="warn" id="clearBtn">結果クリア</button>
+      </div>
+      <div class="result" id="result" style="margin-top:12px">
+        まだ測定していません。
+      </div>
+      <p class="small">
+        使い方：印刷した<strong>4つの黒四角マーカー付きシート</strong>の内側に測定物を置き、シート全体が映るように撮影してください。<br>
+        角Rの四角物でも、最大輪郭から<strong>回転外接矩形</strong>を求めて長辺・短辺を算出します。
+      </p>
+      <p class="small">
+        下のリンクから印刷用SVGを開けます：
+        <a href="./marker_sheet_a4.svg" target="_blank" rel="noopener">marker_sheet_a4.svg</a>
+      </p>
+      <pre id="log"></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const video = document.getElementById('video');
+  const overlay = document.getElementById('overlay');
+  const work = document.getElementById('work');
+  const octx = overlay.getContext('2d');
+  const wctx = work.getContext('2d', { willReadFrequently: true });
+  const resultEl = document.getElementById('result');
+  const logEl = document.getElementById('log');
+  const cvStatus = document.getElementById('cvStatus');
+  const camStatus = document.getElementById('camStatus');
+  const detectStatus = document.getElementById('detectStatus');
+
+  const rows = [];
+  let stream = null;
+  let lastResult = null;
+  let cvReady = false;
+
+  function log(msg){
+    logEl.textContent = (new Date().toLocaleTimeString()) + "  " + msg + "\n" + logEl.textContent.slice(0, 3000);
+  }
+
+  function setCanvasSize() {
+    const w = video.videoWidth || 1280;
+    const h = video.videoHeight || 720;
+    overlay.width = work.width = w;
+    overlay.height = work.height = h;
+    overlay.style.aspectRatio = `${w}/${h}`;
+    video.style.aspectRatio = `${w}/${h}`;
+  }
+
+  async function startCamera(){
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 }
+        },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      setCanvasSize();
+      camStatus.textContent = "カメラ開始済み";
+      log("camera started");
+      requestAnimationFrame(drawPreview);
+    } catch (err) {
+      camStatus.textContent = "カメラ開始失敗";
+      log("camera error: " + err.message);
+      alert("カメラを開始できませんでした。HTTPS配信・カメラ許可・Safari設定を確認してください。");
+    }
+  }
+
+  function drawPreview(){
+    if (!stream) return;
+    setCanvasSize();
+    octx.drawImage(video, 0, 0, overlay.width, overlay.height);
+    requestAnimationFrame(drawPreview);
+  }
+
+  function orderByCenter(markers){
+    // 4 markers => tl,tr,br,bl by centroid
+    const pts = markers.map(m => ({...m, cx: m.cx, cy: m.cy}));
+    pts.sort((a,b) => a.cy - b.cy);
+    const top = pts.slice(0,2).sort((a,b) => a.cx - b.cx);
+    const bot = pts.slice(2,4).sort((a,b) => a.cx - b.cx);
+    return [top[0], top[1], bot[1], bot[0]];
+  }
+
+  function findMarkers(srcMat){
+    const gray = new cv.Mat();
+    const bw = new cv.Mat();
+    cv.cvtColor(srcMat, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(5,5), 0, 0, cv.BORDER_DEFAULT);
+    cv.threshold(gray, bw, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU);
+
+    const contours = new cv.MatVector();
+    const hierarchy = new cv.Mat();
+    cv.findContours(bw, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+    const imgArea = srcMat.cols * srcMat.rows;
+    const found = [];
+    for (let i = 0; i < contours.size(); i++) {
+      const cnt = contours.get(i);
+      const area = cv.contourArea(cnt);
+      if (area < imgArea * 0.0008 || area > imgArea * 0.08) { cnt.delete(); continue; }
+
+      const peri = cv.arcLength(cnt, true);
+      const approx = new cv.Mat();
+      cv.approxPolyDP(cnt, approx, 0.05 * peri, true);
+
+      if (approx.rows === 4 && cv.isContourConvex(approx)) {
+        const rr = cv.minAreaRect(cnt);
+        const size = rr.size;
+        const ratio = Math.max(size.width, size.height) / Math.max(1, Math.min(size.width, size.height));
+        if (ratio < 1.35) {
+          const m = cv.moments(cnt);
+          const cx = m.m10 / m.m00;
+          const cy = m.m01 / m.m00;
+          const box = cv.RotatedRect.points(rr);
+          found.push({ cx, cy, box, area });
+        }
+      }
+      approx.delete();
+      cnt.delete();
+    }
+    contours.delete(); hierarchy.delete(); gray.delete(); bw.delete();
+
+    found.sort((a,b) => b.area - a.area);
+    return found.slice(0, 4);
+  }
+
+  function warpFromMarkers(srcMat, orderedMarkers, outWpx, outHpx){
+    const centers = orderedMarkers.map(m => [m.cx, m.cy]).flat();
+    const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, centers);
+    const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      0,0,
+      outWpx-1,0,
+      outWpx-1,outHpx-1,
+      0,outHpx-1
+    ]);
+    const M = cv.getPerspectiveTransform(srcTri, dstTri);
+    const dst = new cv.Mat();
+    cv.warpPerspective(srcMat, dst, M, new cv.Size(outWpx, outHpx), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
+    srcTri.delete(); dstTri.delete(); M.delete();
+    return dst;
+  }
+
+  function measureObject(warped, mmPerPx){
+    const gray = new cv.Mat();
+    const bw = new cv.Mat();
+    cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
+
+    const mode = document.getElementById('thMode').value;
+    if (mode === 'adaptive') {
+      cv.adaptiveThreshold(gray, bw, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 31, 8);
+    } else {
+      cv.threshold(gray, bw, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU);
+    }
+
+    // remove border/markers influence
+    const margin = Math.round(Math.min(warped.cols, warped.rows) * 0.08);
+    cv.rectangle(bw, new cv.Point(0,0), new cv.Point(warped.cols, margin), new cv.Scalar(0), -1);
+    cv.rectangle(bw, new cv.Point(0,warped.rows-margin), new cv.Point(warped.cols, warped.rows), new cv.Scalar(0), -1);
+    cv.rectangle(bw, new cv.Point(0,0), new cv.Point(margin, warped.rows), new cv.Scalar(0), -1);
+    cv.rectangle(bw, new cv.Point(warped.cols-margin,0), new cv.Point(warped.cols, warped.rows), new cv.Scalar(0), -1);
+
+    const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5,5));
+    cv.morphologyEx(bw, bw, cv.MORPH_OPEN, kernel);
+    cv.morphologyEx(bw, bw, cv.MORPH_CLOSE, kernel);
+    kernel.delete();
+
+    const contours = new cv.MatVector();
+    const hierarchy = new cv.Mat();
+    cv.findContours(bw, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+    const minAreaRatio = parseFloat(document.getElementById('minArea').value || '0.005');
+    const imgArea = warped.cols * warped.rows;
+    let best = null, bestArea = 0;
+
+    for (let i = 0; i < contours.size(); i++) {
+      const cnt = contours.get(i);
+      const area = cv.contourArea(cnt);
+      if (area < imgArea * minAreaRatio) { cnt.delete(); continue; }
+      const rr = cv.minAreaRect(cnt);
+      const dims = [rr.size.width, rr.size.height].sort((a,b)=>b-a);
+      if (area > bestArea) {
+        if (best && best.cnt) best.cnt.delete();
+        bestArea = area;
+        best = { cnt, rr, dims };
+      } else {
+        cnt.delete();
+      }
+    }
+
+    contours.delete(); hierarchy.delete(); gray.delete();
+
+    if (!best) {
+      bw.delete();
+      return { ok:false, reason:"測定物輪郭が見つかりません" };
+    }
+
+    const longPx = Math.max(best.rr.size.width, best.rr.size.height);
+    const shortPx = Math.min(best.rr.size.width, best.rr.size.height);
+    const longMm = longPx * mmPerPx;
+    const shortMm = shortPx * mmPerPx;
+
+    const box = cv.RotatedRect.points(best.rr).map(p => ({x:p.x, y:p.y}));
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = warped.cols;
+    outCanvas.height = warped.rows;
+    cv.imshow(outCanvas, warped);
+    const ctx = outCanvas.getContext('2d');
+    ctx.strokeStyle = '#00FFFF';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(box[0].x, box[0].y);
+    for (let i=1;i<4;i++) ctx.lineTo(box[i].x, box[i].y);
+    ctx.closePath();
+    ctx.stroke();
+
+    best.cnt.delete();
+    bw.delete();
+
+    return {
+      ok:true,
+      longPx, shortPx, longMm, shortMm,
+      previewDataUrl: outCanvas.toDataURL('image/png')
+    };
+  }
+
+  async function snapAndMeasure(){
+    if (!cvReady) {
+      alert("OpenCV.js の読み込み待ちです。");
+      return;
+    }
+    if (!video.videoWidth) {
+      alert("先にカメラ開始してください。");
+      return;
+    }
+
+    setCanvasSize();
+    wctx.drawImage(video, 0, 0, work.width, work.height);
+    const src = cv.imread(work);
+
+    try {
+      const markers = findMarkers(src);
+      if (markers.length !== 4) {
+        detectStatus.textContent = `マーカー${markers.length}/4`;
+        resultEl.innerHTML = `<span class="warnText">4つの黒四角マーカーを検出できませんでした。</span><br>シート全体を入れる・影を減らす・背景を単純にする・マーカーを大きく印刷する、を試してください。`;
+        log(`marker detection failed: ${markers.length}/4`);
+        drawMarkerDebug(markers);
+        return;
+      }
+
+      const ordered = orderByCenter(markers);
+      detectStatus.textContent = "シート検出OK";
+      drawMarkerDebug(ordered);
+
+      const sheetW = parseFloat(document.getElementById('sheetW').value);
+      const sheetH = parseFloat(document.getElementById('sheetH').value);
+
+      // 1px = 0.25mm 相当くらいでワープ
+      const warpW = Math.max(600, Math.round(sheetW * 4));
+      const warpH = Math.max(800, Math.round(sheetH * 4));
+      const warped = warpFromMarkers(src, ordered, warpW, warpH);
+      const mmPerPx = sheetW / warpW; // warp is metric-scaled
+      const measured = measureObject(warped, mmPerPx);
+
+      if (!measured.ok) {
+        resultEl.innerHTML = `<span class="warnText">${measured.reason}</span>`;
+        log(measured.reason);
+        warped.delete();
+        return;
+      }
+
+      const ts = new Date();
+      const row = {
+        timestamp: ts.toISOString(),
+        long_mm: measured.longMm.toFixed(2),
+        short_mm: measured.shortMm.toFixed(2),
+        long_px: measured.longPx.toFixed(1),
+        short_px: measured.shortPx.toFixed(1),
+        sheet_w_mm: sheetW.toFixed(1),
+        sheet_h_mm: sheetH.toFixed(1)
+      };
+      rows.push(row);
+      lastResult = row;
+
+      resultEl.innerHTML =
+        `<div><span class="ok">測定成功</span></div>
+         <div>長辺: <strong>${measured.longMm.toFixed(2)} mm</strong></div>
+         <div>短辺: <strong>${measured.shortMm.toFixed(2)} mm</strong></div>
+         <div class="small">CSVは複数回測定後に保存できます。</div>
+         <div style="margin-top:8px"><img alt="preview" src="${measured.previewDataUrl}" style="width:100%;border-radius:12px"></div>`;
+      log(`measured long=${measured.longMm.toFixed(2)} short=${measured.shortMm.toFixed(2)}`);
+      warped.delete();
+    } finally {
+      src.delete();
+    }
+  }
+
+  function drawMarkerDebug(markers){
+    octx.drawImage(video, 0, 0, overlay.width, overlay.height);
+    octx.strokeStyle = '#00FFFF';
+    octx.fillStyle = '#00FFFF';
+    octx.lineWidth = 3;
+    markers.forEach((m, i) => {
+      octx.beginPath();
+      octx.arc(m.cx, m.cy, 10, 0, Math.PI * 2);
+      octx.fill();
+      octx.fillText(String(i+1), m.cx + 8, m.cy - 8);
+      if (m.box) {
+        octx.beginPath();
+        octx.moveTo(m.box[0].x, m.box[0].y);
+        for (let k=1; k<m.box.length; k++) octx.lineTo(m.box[k].x, m.box[k].y);
+        octx.closePath();
+        octx.stroke();
+      }
+    });
+  }
+
+  function downloadCSV(){
+    if (!rows.length) {
+      alert("まだ測定結果がありません。");
+      return;
+    }
+    const header = Object.keys(rows[0]);
+    const esc = v => `"${String(v).replaceAll('"', '""')}"`;
+    const csv = [header.join(',')]
+      .concat(rows.map(r => header.map(k => esc(r[k])).join(',')))
+      .join('\n');
+    const blob = new Blob(["\ufeff" + csv], {type: 'text/csv;charset=utf-8;'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const d = new Date();
+    const pad = n => String(n).padStart(2,'0');
+    a.download = `measure_${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  function clearResults(){
+    rows.length = 0;
+    lastResult = null;
+    resultEl.textContent = "まだ測定していません。";
+    detectStatus.textContent = "未検出";
+    log("results cleared");
+  }
+
+  document.getElementById('startBtn').addEventListener('click', startCamera);
+  document.getElementById('snapBtn').addEventListener('click', snapAndMeasure);
+  document.getElementById('downloadBtn').addEventListener('click', downloadCSV);
+  document.getElementById('clearBtn').addEventListener('click', clearResults);
+
+  function waitOpenCV() {
+    if (window.cv && cv.getBuildInformation) {
+      cvReady = true;
+      cvStatus.textContent = "OpenCV.js 使用可";
+      log("opencv ready");
+    } else {
+      setTimeout(waitOpenCV, 200);
+    }
+  }
+  waitOpenCV();
+})();
+</script>
+</body>
+</html>
